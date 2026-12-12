@@ -133,8 +133,11 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
     if dur < 25:
         return None, "source too short"
     used_regions = [r for r in state.get("sources", {}).get(source["identifier"], {}).get("regions", [])]
+    # Several windows per source: the three-pass gate rejects most of them, so a
+    # single window would make every film look empty.
+    windows = int(os.environ.get("ST_WINDOWS", "6"))
     best = None
-    for attempt in range(3):
+    for attempt in range(windows):
         if region is not None and attempt == 0:
             start = region
         else:
@@ -154,19 +157,20 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
         chosen = pick(cands, clip, state, set(state.get("texts", [])))
         if not chosen:
             continue
-        best = (clip, chosen, start)
+        clip5 = cut_window(clip, chosen, os.path.join(workdir, "clip5.mp4"))
+        marks = P.detect_logos(clip5)
+        if marks:
+            clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "clip5_clean.mp4"))
+        chunks = refine(clip5, chosen, workdir)
+        if not chunks:
+            print("window %d rejected, trying the next" % attempt, flush=True)
+            continue
+        best = (clip5, chosen, start, chunks, marks or [])
         break
     if not best:
-        return None, "no usable window"
+        return None, "every window failed the three-pass gate"
 
-    clip, chosen, start = best
-    clip5 = cut_window(clip, chosen, os.path.join(workdir, "clip5.mp4"))
-    marks = P.detect_logos(clip5)
-    if marks:
-        clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "clip5_clean.mp4"))
-    chunks = refine(clip5, chosen, workdir)
-    if not chunks:
-        return None, "final pass disagreed with the window"
+    clip5, chosen, start, chunks, marks = best
     out = os.path.join(workdir, "sticker.mp4")
     meas = P.build_sticker(clip5, chunks, out, workdir)
     ver = P.verify(out, chunks, workdir)
@@ -192,7 +196,7 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
         "measurements": meas,
         "checks": {k: v for k, v in ver.items() if k != "frames"},
         "frames": frames,
-        "marks_removed": marks if "marks" in dir() else [],
+        "marks_removed": marks,
         "made_at": stamp,
     }, None
 
