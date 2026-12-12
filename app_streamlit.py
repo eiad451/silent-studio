@@ -1,24 +1,21 @@
-"""Silent Studio — one Arabic chat page on Streamlit.
-
-He types what he wants, it makes the stickers and hands them back in the same
-conversation. A video he uploads is styled with the same pipeline.
-"""
+"""Silent Studio — one Arabic chat page. One column, one input, nothing else."""
 import json
 import os
 import urllib.request
 
 import streamlit as st
 
-# This host gives the app 1 GB of RAM, so the models are chosen to fit: a small
-# wide pass, a tiny cross-check pass, and a small pass on the 5 s that ships.
-os.environ.setdefault("ST_WHISPER_MODEL", "base")
+# This host gives the app 1 GB of RAM. Timing comes from a small faster-whisper
+# model; the words come from whisper.cpp large-v3-turbo, which is what reads
+# Egyptian dialogue.
+os.environ.setdefault("ST_WHISPER_MODEL", "tiny")
 os.environ.setdefault("ST_WHISPER_MODEL2", "tiny")
-os.environ.setdefault("ST_WHISPER_FINAL", "base")
+os.environ.setdefault("ST_WHISPER_FINAL", "tiny")
 os.environ.setdefault("ST_OUT", "/tmp/silent-stickers")
 
 from studio import brain, deliver, worker
 
-st.set_page_config(page_title="Silent Studio", page_icon="🎬", layout="centered")
+st.set_page_config(page_title="Silent", page_icon="🎬", layout="centered")
 
 GALLERY = os.environ.get(
     "ST_GALLERY_URL",
@@ -27,11 +24,11 @@ RAW = "https://raw.githubusercontent.com/eiad451/silent-studio/main/docs/sticker
 
 CSS = """
 <style>
-  .block-container {max-width: 720px; padding-top: 1.2rem;}
-  h1 {letter-spacing: 8px; text-align:center; font-size: 26px; margin-bottom:0}
-  .sub {text-align:center; opacity:.55; font-size:12px; margin-bottom:14px}
-  [data-testid="stChatMessage"] {background: #14141a;}
-  #MainMenu, footer {visibility: hidden;}
+  .block-container {max-width: 640px; padding-top: 2.2rem;}
+  h1 {letter-spacing: 10px; text-align:center; font-size: 22px; font-weight:500;
+      opacity:.85; margin-bottom: 18px}
+  [data-testid="stChatMessage"] {background: transparent; padding: .35rem 0;}
+  #MainMenu, footer, header {visibility: hidden;}
 </style>
 """
 
@@ -45,19 +42,9 @@ def gallery():
         return {"items": []}
 
 
-def show_sticker(path, text):
-    st.video(path)
-    with open(path, "rb") as f:
-        st.download_button("حمّل الملصق", f.read(), file_name=os.path.basename(path),
-                           mime="video/mp4", key="dl_" + os.path.basename(path))
-    if text:
-        st.caption(text)
-
-
 def main():
     st.markdown(CSS, unsafe_allow_html=True)
     st.markdown("<h1>S i l e n t</h1>", unsafe_allow_html=True)
-    st.markdown('<div class="sub">استوديو الملصقات</div>', unsafe_allow_html=True)
 
     if "hist" not in st.session_state:
         st.session_state.hist = []
@@ -65,11 +52,9 @@ def main():
         st.session_state.boot = True
         items = gallery().get("items", [])[:3]
         if items:
-            st.session_state.hist.append(
-                ("assistant", "الشغل الجديد جاهز يا ريس. خد.", items))
+            st.session_state.hist.append(("assistant", "الشغل الجديد جاهز.", items))
         else:
-            st.session_state.hist.append(
-                ("assistant", "تمام يا ريس. اكتب عايز إيه وأنا أعمل الملصقات.", []))
+            st.session_state.hist.append(("assistant", "تمام، اكتب عايز إيه.", []))
 
     for role, text, files in st.session_state.hist:
         with st.chat_message(role):
@@ -78,58 +63,59 @@ def main():
             for f in files:
                 if isinstance(f, dict) and f.get("name"):
                     st.video(RAW + f["name"])
-                    st.caption(f.get("text", ""))
                     st.markdown("[حمّل](%s%s)" % (RAW, f["name"]))
                 elif isinstance(f, str) and os.path.exists(f):
-                    show_sticker(f, "")
+                    st.video(f)
+                    with open(f, "rb") as fh:
+                        st.download_button("حمّل", fh.read(), file_name=os.path.basename(f),
+                                           mime="video/mp4", key="dl_" + os.path.basename(f))
 
-    up = st.file_uploader("فيديو من عندك", type=["mp4", "mov", "m4v", "webm"])
-    msg = st.chat_input("اكتب هنا… «اعملي 5 ملصقات من مسرح مصر»")
+    prompt = st.chat_input("اكتب…", accept_file=True,
+                           file_type=["mp4", "mov", "m4v", "webm"])
+    if not prompt:
+        return
 
-    if up is not None:
-        tmp = os.path.join("/tmp", "up_" + up.name)
+    upload = prompt.files[0] if getattr(prompt, "files", None) else None
+    msg = (prompt.text or "").strip()
+
+    if upload is not None:
+        st.session_state.hist.append(("user", "خد الفيديو ده", []))
+        tmp = os.path.join("/tmp", "up_" + upload.name)
         with open(tmp, "wb") as f:
-            f.write(up.getbuffer())
-        st.session_state.hist.append(("user", "الفيديو ده", []))
-        with st.spinner("بقص وأكتب على الفيديو…"):
+            f.write(upload.getbuffer())
+        with st.spinner("بشتغل…"):
             item, err = worker.style_upload(tmp)
         if item:
             deliver.publish_to_repo(item)
-            st.session_state.hist.append(("assistant", "خد يا ريس، نفس الستايل.", [item["file"]]))
+            st.session_state.hist.append(("assistant", "خد.", [item["file"]]))
         else:
-            st.session_state.hist.append(
-                ("assistant", "الفيديو ده مش طالع منه حاجة تنفع. ابعت جزء فيه الكلام.", []))
+            st.session_state.hist.append(("assistant", "الفيديو ده مش طالع منه حاجة. ابعت جزء فيه الكلام.", []))
         st.rerun()
 
-    if msg:
-        st.session_state.hist.append(("user", msg, []))
-        req = brain.parse_request(msg) or brain.parse_request_fallback(msg)
-        intent = (req.get("intent") or "make").lower()
-        if intent == "status":
-            st_state = worker.load_state()
-            n = len(st_state.get("stickers", []))
-            st.session_state.hist.append(
-                ("assistant", "عندك %d ملصق. تحب أعمل كام واحد؟" % n, []))
-        elif intent == "ask":
-            st.session_state.hist.append(
-                ("assistant", req.get("question") or "تحب أعمل كام ملصق ومن أنهي حاجة؟", []))
-        elif intent == "other":
-            st.session_state.hist.append(
-                ("assistant", "ده شغل ملصقات بس يا ريس. قولي عايز ملصقات من إيه.", []))
+    if not msg:
+        return
+    st.session_state.hist.append(("user", msg, []))
+    req = brain.parse_request(msg) or brain.parse_request_fallback(msg)
+    intent = (req.get("intent") or "make").lower()
+
+    if intent == "status":
+        n = len(worker.load_state().get("stickers", []))
+        st.session_state.hist.append(("assistant", "عندك %d ملصق." % n, []))
+    elif intent == "ask":
+        st.session_state.hist.append(("assistant", req.get("question") or "كام ملصق ومن إيه؟", []))
+    elif intent == "other":
+        st.session_state.hist.append(("assistant", "أنا للملصقات بس. عايز ملصقات من إيه؟", []))
+    else:
+        count = max(1, min(int(req.get("count") or 3), 6))
+        with st.spinner("بشتغل…"):
+            made, errors = worker.make_batch(count=count, query=req.get("query") or None)
+        if not made:
+            st.session_state.hist.append(("assistant", "مفيش مشهد نضف دلوقتي.", []))
         else:
-            count = max(1, min(int(req.get("count") or 3), 6))
-            with st.spinner("بشتغل… اختار مشهد، قص، كتب الكلام، وظبط الصوت."):
-                made, errors = worker.make_batch(count=count, query=req.get("query") or None)
-            if not made:
-                st.session_state.hist.append(
-                    ("assistant", "مفيش مشهد نضف دلوقتي. بجرب مصدر تاني.", []))
-            else:
-                for m in made:
-                    deliver.publish_to_repo(m)
-                files = [m["file"] for m in made]
-                line = brain.reply(msg, made) or "خد يا ريس."
-                st.session_state.hist.append(("assistant", line, files))
-        st.rerun()
+            for m in made:
+                deliver.publish_to_repo(m)
+            st.session_state.hist.append(("assistant", brain.reply(msg, made) or "خد.", [m["file"] for m in made]))
+    st.rerun()
 
 
 main()

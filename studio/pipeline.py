@@ -631,3 +631,82 @@ def verify(out, chunks, tmpdir, mode="cut"):
             frames.append(fp)
     res["frames"] = frames
     return res
+
+
+# ------------------------------------------------- big-model wording (whisper.cpp)
+
+_big = {}
+
+
+def get_big_model(size=None):
+    """whisper.cpp large-v3-turbo q5: 573 MB, coherent on Egyptian dialogue.
+
+    It gives us the words. Timing stays with faster-whisper, because this build
+    does not expose token timestamps.
+    """
+    from pywhispercpp.model import Model
+    size = size or os.environ.get("ST_BIG_MODEL", "large-v3-turbo-q5_0")
+    if size not in _big:
+        _big[size] = Model(size, redirect_whispercpp_logs_to=False,
+                           n_threads=int(os.environ.get("ST_BIG_THREADS", "2")))
+    return _big[size]
+
+
+def transcribe_big(wav):
+    """Sentence-level text with coarse times, from the big model."""
+    m = get_big_model()
+    audio = load_audio(wav)
+    segs = m.transcribe(audio, language="ar", print_progress=False, print_realtime=False)
+    out = []
+    for s in segs:
+        txt = (s.text or "").strip()
+        if txt:
+            out.append({"start": s.t0 / 100.0, "end": s.t1 / 100.0, "text": txt})
+    return out
+
+
+def merge_words(big_segs, fast_words):
+    """Big model's words, timed by the fast model's word timings.
+
+    Returns (words, agreement). Words are aligned by normalized form; unmatched
+    big words take an interpolated time between their neighbours, so a word the
+    big model hears and the small one misses still lands on the beat.
+    """
+    import difflib
+    big_words = []
+    for s in big_segs:
+        toks = s["text"].split()
+        if not toks:
+            continue
+        span = max(0.05, s["end"] - s["start"])
+        total = sum(len(t) for t in toks) or 1
+        acc = 0.0
+        for t in toks:
+            w = len(t) / total * span
+            big_words.append({"w": t, "start": s["start"] + acc, "end": s["start"] + acc + w})
+            acc += w
+    if not big_words or not fast_words:
+        return None, 0.0
+    a = [norm(x["w"]) for x in big_words]
+    b = [norm(x["w"]) for x in fast_words]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    matched = {}
+    for i, j, size in sm.get_matching_blocks():
+        for k in range(size):
+            matched[i + k] = j + k
+    agree = difflib.SequenceMatcher(None, " ".join(a), " ".join(b)).ratio()
+    out = []
+    for i, w in enumerate(big_words):
+        if i in matched:
+            f = fast_words[matched[i]]
+            out.append({"w": w["w"], "start": f["start"], "end": f["end"],
+                        "p": f.get("p", 0.8)})
+        else:
+            out.append({"w": w["w"], "start": w["start"], "end": w["end"], "p": 0.6})
+    # keep times monotonic
+    for i in range(1, len(out)):
+        if out[i]["start"] < out[i - 1]["start"]:
+            out[i]["start"] = out[i - 1]["start"]
+        if out[i]["end"] <= out[i]["start"]:
+            out[i]["end"] = out[i]["start"] + 0.12
+    return out, agree

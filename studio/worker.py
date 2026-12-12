@@ -99,30 +99,36 @@ def chunks_for(cand, offset=0.0):
 
 
 def refine(clip5, chosen, workdir):
-    """Second opinion on the exact 5 s that will ship, with a bigger model.
-
-    The words that go on screen come from this pass, not from the wide one, so a
-    line only ships when two independent passes agree on it.
-    """
+    """Wording from the big model, timing from the fast one."""
     wav = os.path.join(workdir, "ref.wav")
     P.to_wav(clip5, wav)
-    big = P.get_model(os.environ.get("ST_WHISPER_FINAL", "medium"))
-    words, segs, _ = P.transcribe(wav, model=big, beam=5)
+    fast = P.get_model(os.environ.get("ST_WHISPER_FINAL", "base"))
+    fast_words, _, _ = P.transcribe(wav, model=fast, beam=5)
+
+    words = fast_words
+    try:
+        big_segs = P.transcribe_big(wav)
+        merged, agree = P.merge_words(big_segs, fast_words)
+    except Exception as e:
+        print("big model unavailable:", e, flush=True)
+        merged, agree = None, None
+    if merged and agree is not None:
+        if agree < float(os.environ.get("ST_AGREE_MIN", "0.40")):
+            return None
+        words = merged
+    elif fast_words:
+        want = [{"w": w} for w in chosen["text"].split()]
+        if P.agreement(want, fast_words) < float(os.environ.get("ST_AGREE_MIN", "0.40")):
+            return None
     if not words:
-        return None
-    want = [{"w": w} for w in chosen["text"].split()]
-    ag = P.agreement(want, words)
-    if ag < float(os.environ.get("ST_AGREE_MIN", "0.45")):
         return None
     chunks = P.make_chunks(words, 0.0, P.WIN)
     if not chunks:
         return None
-    # keep captions inside the 5 s that is actually encoded
     for c in chunks:
         c["start"] = round(max(0.0, c["start"]), 3)
         c["end"] = round(min(P.WIN - 0.05, c["end"]), 3)
-    chunks = [c for c in chunks if c["end"] > c["start"] + 0.05]
-    return chunks or None
+    return [c for c in chunks if c["end"] > c["start"] + 0.05] or None
 
 
 def make_from_source(source, state, workdir=None, region=None, tag=""):
