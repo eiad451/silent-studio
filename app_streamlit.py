@@ -29,6 +29,11 @@ CSS = """
       opacity:.85; margin-bottom: 18px}
   [data-testid="stChatMessage"] {background: transparent; padding: .35rem 0;}
   #MainMenu, footer, header {visibility: hidden;}
+  .clip {display:flex; flex-direction:column; align-items:center; gap:8px; margin:6px 0 2px}
+  .clip video {width:260px; height:260px; object-fit:cover; border-radius:16px;
+               background:#000; display:block}
+  .clip a.get {font-size:13px; text-decoration:none; color:#0b0b0d; background:#f2f2f4;
+               padding:8px 16px; border-radius:10px; font-weight:600}
 </style>
 """
 
@@ -61,14 +66,20 @@ def main():
             if text:
                 st.write(text)
             for f in files:
-                if isinstance(f, dict) and f.get("name"):
-                    st.video(RAW + f["name"])
-                    st.markdown("[حمّل](%s%s)" % (RAW, f["name"]))
+                url = None
+                if isinstance(f, dict):
+                    url = f.get("url") or (RAW + f["name"] if f.get("name") else None)
+                elif isinstance(f, tuple) and len(f) == 2:
+                    url = f[1]
+                elif isinstance(f, str) and f.startswith("http"):
+                    url = f
+                if url:
+                    st.markdown(
+                        '<div class="clip"><video src="%s" controls playsinline preload="metadata">'
+                        '</video><a class="get" href="%s" download>حمّل</a></div>' % (url, url),
+                        unsafe_allow_html=True)
                 elif isinstance(f, str) and os.path.exists(f):
                     st.video(f)
-                    with open(f, "rb") as fh:
-                        st.download_button("حمّل", fh.read(), file_name=os.path.basename(f),
-                                           mime="video/mp4", key="dl_" + os.path.basename(f))
 
     prompt = st.chat_input("اكتب…", accept_file=True,
                            file_type=["mp4", "mov", "m4v", "webm"])
@@ -86,8 +97,8 @@ def main():
         with st.spinner("بشتغل…"):
             item, err = worker.style_upload(tmp)
         if item:
-            deliver.publish_to_repo(item)
-            st.session_state.hist.append(("assistant", "خد.", [item["file"]]))
+            url = deliver.publish_to_repo(item)
+            st.session_state.hist.append(("assistant", "خد.", [url or item["file"]]))
         else:
             st.session_state.hist.append(("assistant", "الفيديو ده مش طالع منه حاجة. ابعت جزء فيه الكلام.", []))
         st.rerun()
@@ -112,9 +123,10 @@ def main():
         if not made:
             st.session_state.hist.append(("assistant", "مفيش مشهد نضف دلوقتي.", []))
         else:
+            urls = []
             for m in made:
-                deliver.publish_to_repo(m)
-            st.session_state.hist.append(("assistant", brain.reply(msg, made) or "خد.", [m["file"] for m in made]))
+                urls.append(deliver.publish_to_repo(m) or m["file"])
+            st.session_state.hist.append(("assistant", brain.reply(msg, made) or "خد.", urls))
     st.rerun()
 
 
