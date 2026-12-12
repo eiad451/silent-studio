@@ -19,7 +19,8 @@
   .txt { font-size:14px; line-height:1.5; opacity:.92; }
   .src { font-size:11px; opacity:.45; margin-top:3px; }
   a.dl { flex:0 0 auto; text-decoration:none; color:#0b0b0d; background:#f2f2f4;
-         padding:8px 14px; border-radius:10px; font-size:13px; font-weight:600; }
+         padding:12px 18px; border-radius:12px; font-size:15px; font-weight:700; }
+  .meta { border-bottom:1px solid #202027; }
   .empty { text-align:center; opacity:.5; padding:60px 20px; font-size:14px; }
   footer { text-align:center; font-size:11px; opacity:.35; padding:10px 0 26px; }
 </style>
@@ -45,7 +46,6 @@ fetch('gallery.json?' + Date.now()).then(r => r.json()).then(d => {
     const v = document.createElement('video');
     v.src = 'stickers/' + it.name;
     v.controls = true; v.playsInline = true; v.preload = 'metadata';
-    card.appendChild(v);
     const meta = document.createElement('div');
     meta.className = 'meta';
     const t = document.createElement('div');
@@ -62,6 +62,7 @@ fetch('gallery.json?' + Date.now()).then(r => r.json()).then(d => {
     a.textContent = 'حمّل';
     meta.appendChild(t); meta.appendChild(a);
     card.appendChild(meta);
+    card.appendChild(v);
     grid.appendChild(card);
   }
 }).catch(() => {
