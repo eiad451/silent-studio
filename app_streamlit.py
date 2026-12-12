@@ -69,11 +69,9 @@ def main():
     try:
         with st.spinner("بشتغل…"):
             item, err = renderer.render(src, start, end, caption, crop=(crop or None))
-    except renderer.RenderError as e:
-        st.error(MSG.get(e.code, MSG["build"]))
-        return
-    except Exception:
-        st.error(MSG["build"])
+    except Exception as e:
+        # a failure is one Arabic sentence, never a stack trace
+        st.error(MSG.get(getattr(e, "code", None), MSG["build"]))
         return
     if not item:
         st.error(MSG["build"])
