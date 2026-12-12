@@ -590,6 +590,58 @@ def patch_marks(clip, boxes, out):
     return out
 
 
+def black_bars(clip, samples=8, thresh=18.0):
+    """Find letterbox columns/rows baked into the source."""
+    info = probe(clip)
+    W_, H_ = int(info["width"]), int(info["height"])
+    dur = info["duration"]
+    frames = []
+    for i in range(samples):
+        t = 0.1 + (dur - 0.3) * i / max(1, samples - 1)
+        p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-ss", "%.2f" % t,
+                            "-i", clip, "-frames:v", "1", "-f", "rawvideo",
+                            "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if p.stdout and len(p.stdout) >= W_ * H_ * 3:
+            frames.append(np.frombuffer(p.stdout[:W_ * H_ * 3], dtype=np.uint8)
+                          .reshape(H_, W_, 3).astype(np.float32).mean(axis=2))
+    if len(frames) < 3:
+        return 0, 0, 0, 0
+    col = np.stack(frames).mean(axis=0).mean(axis=0)
+    row = np.stack(frames).mean(axis=0).mean(axis=1)
+    left = 0
+    while left < W_ * 0.25 and col[left] < thresh:
+        left += 1
+    right = 0
+    while right < W_ * 0.25 and col[W_ - 1 - right] < thresh:
+        right += 1
+    top = 0
+    while top < H_ * 0.25 and row[top] < thresh:
+        top += 1
+    bottom = 0
+    while bottom < H_ * 0.25 and row[H_ - 1 - bottom] < thresh:
+        bottom += 1
+    return int(left), int(right), int(top), int(bottom)
+
+
+def crop_bars(clip, out):
+    """Crop baked-in letterbox bars, then keep the width at 640."""
+    left, right, top, bottom = black_bars(clip)
+    info = probe(clip)
+    W_, H_ = int(info["width"]), int(info["height"])
+    w, h = W_ - left - right, H_ - top - bottom
+    if left + right + top + bottom < 8 or w < 64 or h < 64:
+        shutil.copyfile(clip, out)
+        return out, (left, right, top, bottom)
+    p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip,
+                        "-vf", "crop=%d:%d:%d:%d,scale=%d:-2" % (w, h, left, top, W_),
+                        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-c:a", "copy", out],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        shutil.copyfile(clip, out)
+    return out, (left, right, top, bottom)
+
+
 def crop_top(clip, band, out):
     """Cut a site mark off the top edge instead of painting over it.
 

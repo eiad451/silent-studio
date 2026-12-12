@@ -33,6 +33,8 @@ def main():
         start = c1.number_input("من (ثانية)", min_value=0.0, value=0.0, step=0.5)
         end = c2.number_input("لـ (ثانية)", min_value=0.0, value=5.0, step=0.5)
         caption = st.text_input("الكلام", placeholder="اكتب الجملة اللي بتتقال")
+        crop = st.number_input("قص من فوق (بكسل، 0 = تلقائي)", min_value=0, max_value=400,
+                               value=0, step=10)
         go = st.form_submit_button("اعمل الملصق")
 
     if not go:
@@ -59,7 +61,7 @@ def main():
         return
 
     with st.spinner("بشتغل…"):
-        item, err = renderer.render(src, start, end, caption)
+        item, err = renderer.render(src, start, end, caption, crop=(crop or None))
     if not item:
         st.error("مقدرتش أطلع الملف: %s" % err)
         return

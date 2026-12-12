@@ -28,7 +28,7 @@ def even_words(caption, dur):
     return out
 
 
-def render(src, start, end, caption, out_dir=None, log=print):
+def render(src, start, end, caption, out_dir=None, crop=None, log=print):
     """src: a local file or an http(s) url. start/end: seconds. caption: his line."""
     start = float(start)
     dur = max(4.5, min(5.0, float(end) - start))
@@ -36,6 +36,8 @@ def render(src, start, end, caption, out_dir=None, log=print):
     clip = os.path.join(tmp, "clip5.mp4")
     log("cut %.2f +%.2f" % (start, dur))
     P.extract(src, start, dur, clip)
+    clip, bars = P.crop_bars(clip, os.path.join(tmp, "bars.mp4"))
+    log("bars cropped: %s" % (bars,))
     real = P.probe(clip)["duration"]
     words = even_words(caption, real)
     chunks = P.make_chunks(words, 0.0, real)
@@ -46,9 +48,13 @@ def render(src, start, end, caption, out_dir=None, log=print):
         log("marks: %s" % marks)
         H = P.probe(clip)["height"]
         top = [m for m in marks if m["corner"] in ("tl", "tr") and m["y"] <= H * 0.12]
-        if top:
+        band = 0
+        if crop is not None and int(crop) > 0:
+            band = int(crop)
+        elif top:
             # the master prompt's own rule: crop the top strip a site mark sits in
             band = min(int(H * 0.18), max(m["y"] + m["h"] for m in top) + 6)
+        if band:
             log("cropping top %d px" % band)
             clip = P.crop_top(clip, band, os.path.join(tmp, "crop.mp4"))
             marks = [m for m in marks if m not in top]
