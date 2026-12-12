@@ -9,6 +9,13 @@ import urllib.request
 
 import streamlit as st
 
+# This host gives the app 1 GB of RAM, so the models are chosen to fit: a small
+# wide pass, a tiny cross-check pass, and a small pass on the 5 s that ships.
+os.environ.setdefault("ST_WHISPER_MODEL", "base")
+os.environ.setdefault("ST_WHISPER_MODEL2", "tiny")
+os.environ.setdefault("ST_WHISPER_FINAL", "base")
+os.environ.setdefault("ST_OUT", "/tmp/silent-stickers")
+
 from studio import brain, worker
 
 st.set_page_config(page_title="Silent Studio", page_icon="🎬", layout="centered")

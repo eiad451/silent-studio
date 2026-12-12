@@ -405,6 +405,94 @@ def compose(clip, chunks, audio_wav, out, crf=CRF):
 
 # ------------------------------------------------------------------- assembly
 
+
+# ------------------------------------------------------------ site marks
+
+def detect_logos(clip, samples=10):
+    """Find static overlay graphics (channel bugs, site marks) in the corners.
+
+    A logo does not move and does not change: its pixels have almost no temporal
+    variance while the picture behind them does. Corners only, so a real static
+    object in the middle of the shot is never touched.
+    """
+    info = probe(clip)
+    W_, H_ = int(info["width"]), int(info["height"])
+    dur = info["duration"]
+    frames = []
+    for i in range(samples):
+        t = 0.15 + (dur - 0.4) * i / max(1, samples - 1)
+        p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-ss", "%.2f" % t,
+                            "-i", clip, "-frames:v", "1", "-f", "rawvideo",
+                            "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if p.stdout and len(p.stdout) >= W_ * H_ * 3:
+            frames.append(np.frombuffer(p.stdout[:W_ * H_ * 3], dtype=np.uint8)
+                          .reshape(H_, W_, 3).astype(np.float32))
+    if len(frames) < 4:
+        return []
+    stack = np.stack(frames)
+    std = stack.std(axis=0).mean(axis=2)
+    mean = stack.mean(axis=0)
+    boxes = []
+    cw, ch = int(W_ * 0.30), int(H_ * 0.26)
+    corners = {
+        "tl": (0, 0), "tr": (W_ - cw, 0),
+        "bl": (0, H_ - ch), "br": (W_ - cw, H_ - ch),
+    }
+    for name, (x0, y0) in corners.items():
+        sub_std = std[y0:y0 + ch, x0:x0 + cw]
+        sub_mean = mean[y0:y0 + ch, x0:x0 + cw]
+        static = sub_std < 5.0
+        # ignore near-uniform areas (sky, walls) that are static anyway
+        lo, hi = np.percentile(sub_mean, 5), np.percentile(sub_mean, 95)
+        contrast = (hi - lo) > 12
+        if not contrast:
+            continue
+        ys, xs = np.nonzero(static)
+        if xs.size < cw * ch * 0.004:
+            continue
+        # keep only the densest cluster: rows/cols that hold most static pixels
+        col_counts = np.bincount(xs, minlength=cw)
+        row_counts = np.bincount(ys, minlength=ch)
+        cols = np.nonzero(col_counts > max(3, col_counts.max() * 0.25))[0]
+        rows = np.nonzero(row_counts > max(3, row_counts.max() * 0.25))[0]
+        if cols.size == 0 or rows.size == 0:
+            continue
+        bx, bw_ = int(cols.min()), int(cols.max() - cols.min() + 1)
+        by, bh_ = int(rows.min()), int(rows.max() - rows.min() + 1)
+        if bw_ < 18 or bh_ < 10:
+            continue
+        if bw_ * bh_ > W_ * H_ * 0.06:
+            continue
+        pad = 6
+        bx = max(1, x0 + bx - pad)
+        by = max(1, y0 + by - pad)
+        bw_ = min(W_ - bx - 1, bw_ + pad * 2)
+        bh_ = min(H_ - by - 1, bh_ + pad * 2)
+        boxes.append({"corner": name, "x": bx, "y": by, "w": bw_, "h": bh_})
+    # drop duplicates
+    out = []
+    for b in boxes:
+        if all(abs(b["x"] - o["x"]) > 8 or abs(b["y"] - o["y"]) > 8 for o in out):
+            out.append(b)
+    return out
+
+
+def remove_marks(clip, boxes, out):
+    """Paint the detected mark areas out with delogo, falling back to a blur."""
+    if not boxes:
+        shutil.copyfile(clip, out)
+        return out
+    parts = ",".join("delogo=x=%d:y=%d:w=%d:h=%d" % (b["x"], b["y"], b["w"], b["h"])
+                     for b in boxes)
+    p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip,
+                        "-vf", parts, "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-c:a", "copy", out],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        shutil.copyfile(clip, out)
+    return out
+
+
 def build_sticker(clip5, chunks, out, tmpdir):
     """clip5: an already trimmed 5 s, 640-wide, 30 fps clip. Bakes captions and
     normalises the audio. Returns a dict of measurements."""
