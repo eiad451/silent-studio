@@ -36,14 +36,20 @@ def render(src, start, end, caption, out_dir=None, crop=None, log=print):
     clip = os.path.join(tmp, "clip5.mp4")
     log("cut %.2f +%.2f" % (start, dur))
     P.extract(src, start, dur, clip)
-    clip, bars = P.crop_bars(clip, os.path.join(tmp, "bars.mp4"))
-    log("bars cropped: %s" % (bars,))
+    try:
+        clip, bars = P.crop_bars(clip, os.path.join(tmp, "bars.mp4"))
+        log("bars cropped: %s" % (bars,))
+    except AttributeError:
+        log("bars: cropper unavailable")
     real = P.probe(clip)["duration"]
     words = even_words(caption, real)
     chunks = P.make_chunks(words, 0.0, real)
     if not chunks:
         return None, "empty caption"
-    marks = P.bright_block_marks(clip) or P.detect_logos(clip)
+    try:
+        marks = P.bright_block_marks(clip) or P.detect_logos(clip)
+    except AttributeError:
+        marks = []
     if marks:
         log("marks: %s" % marks)
         H = P.probe(clip)["height"]
