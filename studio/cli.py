@@ -22,7 +22,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.source and args.start is not None and args.end is not None and args.caption:
-        item, err = renderer.render(args.source, args.start, args.end, args.caption)
+        try:
+            item, err = renderer.render(args.source, args.start, args.end, args.caption)
+        except renderer.RenderError as e:
+            print(json.dumps({"made": [], "errors": [e.code]}, ensure_ascii=False))
+            return 1
         made = [{"file": item["file"], "name": item["name"], "text": item["text"],
                  "source": args.source, "measurements": item["measurements"]}] if item else []
         errors = [err] if err else []

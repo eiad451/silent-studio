@@ -60,10 +60,23 @@ def main():
         st.warning("هات لينك أو ارفع مقطع.")
         return
 
-    with st.spinner("بشتغل…"):
-        item, err = renderer.render(src, start, end, caption, crop=(crop or None))
+    MSG = {
+        "source": "مقدرتش أوصل للفيديو ده. اتأكد إن اللينك بيفتح في المتصفح، أو ارفع الملف.",
+        "noaudio": "المقطع ده مفيهوش صوت، والملصق محتاج كلام.",
+        "range": "الوقت اللي اخترته مش موجود في الفيديو. جرّب رقم أصغر.",
+        "build": "حصلت مشكلة وأنا بجهز الملف. جرّب تاني.",
+    }
+    try:
+        with st.spinner("بشتغل…"):
+            item, err = renderer.render(src, start, end, caption, crop=(crop or None))
+    except renderer.RenderError as e:
+        st.error(MSG.get(e.code, MSG["build"]))
+        return
+    except Exception:
+        st.error(MSG["build"])
+        return
     if not item:
-        st.error("مقدرتش أطلع الملف: %s" % err)
+        st.error(MSG["build"])
         return
 
     st.video(item["file"])

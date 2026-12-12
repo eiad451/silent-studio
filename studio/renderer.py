@@ -28,6 +28,14 @@ def even_words(caption, dur):
     return out
 
 
+class RenderError(Exception):
+    """A failure with a code the page turns into one Arabic sentence."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
 def render(src, start, end, caption, out_dir=None, crop=None, log=print):
     """src: a local file or an http(s) url. start/end: seconds. caption: his line."""
     start = float(start)
@@ -35,7 +43,18 @@ def render(src, start, end, caption, out_dir=None, crop=None, log=print):
     tmp = tempfile.mkdtemp(prefix="rnd_")
     clip = os.path.join(tmp, "clip5.mp4")
     log("cut %.2f +%.2f" % (start, dur))
-    P.extract(src, start, dur, clip)
+    try:
+        P.extract(src, start, dur, clip)
+    except Exception as e:
+        log("extract failed: %s" % e)
+        raise RenderError("source")
+    if not os.path.exists(clip) or os.path.getsize(clip) < 1000:
+        raise RenderError("source")
+    info = P.probe(clip)
+    if not info or info.get("duration", 0) < 0.5:
+        raise RenderError("range")
+    if not info.get("has_audio"):
+        raise RenderError("noaudio")
     try:
         clip, bars = P.crop_bars(clip, os.path.join(tmp, "bars.mp4"))
         log("bars cropped: %s" % (bars,))
@@ -70,7 +89,8 @@ def render(src, start, end, caption, out_dir=None, crop=None, log=print):
     meas = P.build_sticker(clip, chunks, out, tmp)
     ver = P.verify(out, chunks, tmp, mode="render")
     if ver["failures"]:
-        return None, "verify: %s" % ver["failures"]
+        log("verify: %s" % ver["failures"])
+        raise RenderError("build")
     out_dir = out_dir or os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "stickers")
     os.makedirs(out_dir, exist_ok=True)
