@@ -176,10 +176,28 @@ def discover(used, limit=14):
     return out
 
 
+def _norm_title(s):
+    return (s or '').replace('أ', 'ا').replace('إ', 'ا').replace('آ', 'ا') \
+        .replace('ة', 'ه').replace('ى', 'ي').strip()
+
+
 def discover_by_query(query, limit=6):
-    """Sources for a named film / troupe / channel he asked for."""
-    q = 'mediatype:movies AND (title:(%s) OR subject:(%s))' % (query, query)
+    """Sources for a named film / troupe / channel he asked for.
+
+    The cache is checked first: a source we already found keeps its Arabic
+    title, and archive.org's own search barely matches Arabic script.
+    """
     out = []
+    qn = _norm_title(query)
+    for ident, meta in _load_cache().items():
+        title = _norm_title(meta.get("title") if isinstance(meta, dict) else "")
+        if qn and qn in title:
+            v = best_video(ident)
+            if v:
+                out.append(v)
+        if len(out) >= limit:
+            return out
+    q = 'mediatype:movies AND (title:(%s) OR subject:(%s))' % (query, query)
     for doc in search_identifiers(q, rows=25):
         ident = doc.get("identifier")
         if not ident:

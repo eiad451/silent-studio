@@ -227,8 +227,13 @@ def make_batch(count=3, query=None, mood=None, log=print):
     used = list(st.get("sources", {}).keys())
     pool = []
     if query:
+        # What he named, or nothing. Never a random stand-in for a named film.
         pool = S.discover_by_query(query)
-    pool = pool + S.discover(used)
+        if not pool:
+            log("no source for: %s" % query)
+            return [], ["مفيش مصدر بالاسم: %s" % query]
+    else:
+        pool = S.discover(used)
     made, errors = [], []
     tried = set()
     for source in pool:
