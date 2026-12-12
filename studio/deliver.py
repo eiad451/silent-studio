@@ -3,6 +3,7 @@
 Every channel is optional. A missing secret disables that channel; nothing here
 can stop a sticker from being made.
 """
+import base64
 import json
 import mimetypes
 import os
@@ -33,15 +34,33 @@ def _post_multipart(url, fields, file_path, field_name="file", timeout=120):
         return r.read().decode("utf-8", "replace")
 
 
-def to_drive(file_path, caption="", timeout=120):
-    """Upload through the Apps Script web app on his own Google account."""
+def to_drive(file_path, caption="", timeout=180):
+    """Upload through the Apps Script web app on his own Google account.
+
+    Apps Script never exposes file parts (a multipart upload arrives with only
+    the text fields), so the bytes travel as base64 in a form field.
+    """
     url = os.environ.get("DRIVE_WEBHOOK")
     token = os.environ.get("DRIVE_WEBHOOK_TOKEN", "")
     if not url:
         return None
     try:
-        out = _post_multipart(url, {"token": token, "caption": caption}, file_path, timeout=timeout)
-        return {"ok": True, "response": out[:400]}
+        with open(file_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("ascii")
+        fields = {"token": token, "name": os.path.basename(file_path), "b64": b64}
+        if caption:
+            fields["caption"] = caption[:900]
+        req = urllib.request.Request(
+            url, data=urllib.parse.urlencode(fields).encode(), method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode("utf-8", "replace")
+        try:
+            d = json.loads(txt)
+        except Exception:
+            return {"ok": False, "error": txt[:200]}
+        return {"ok": bool(d.get("ok")), "id": d.get("id"), "url": d.get("url"),
+                "why": d.get("why") or d.get("msg")}
     except Exception as e:
         return {"ok": False, "error": str(e)[:300]}
 
