@@ -111,17 +111,18 @@ def refine(clip5, chosen, workdir):
         words, big_text, detail = P.three_way(wav)
     except Exception as e:
         print("three-way failed: %s" % e, flush=True)
-        return None
+        return None, None
     if not words:
         print("rejected: passes disagree | %r" % (detail,), flush=True)
-        return None
+        return None, None
     chunks = P.make_chunks(words, 0.0, P.WIN)
     if not chunks:
-        return None
+        return None, None
     for c in chunks:
         c["start"] = round(max(0.0, c["start"]), 3)
         c["end"] = round(min(P.WIN - 0.05, c["end"]), 3)
-    return [c for c in chunks if c["end"] > c["start"] + 0.05] or None
+    kept = [c for c in chunks if c["end"] > c["start"] + 0.05]
+    return (kept or None), big_text
 
 
 def make_from_source(source, state, workdir=None, region=None, tag=""):
@@ -132,40 +133,75 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
     if dur < 25:
         return None, "source too short"
     used_regions = [r for r in state.get("sources", {}).get(source["identifier"], {}).get("regions", [])]
-    # Several windows per source: the three-pass gate rejects most of them, so a
-    # single window would make every film look empty.
-    windows = int(os.environ.get("ST_WINDOWS", "6"))
+    # Windows that begin and end on a speech boundary: a random slice makes its
+    # first and last word ambiguous, which manufactures a one-word disagreement.
     best = None
-    for attempt in range(windows):
-        if region is not None and attempt == 0:
-            start = region
-        else:
-            lo, hi = dur * 0.08, dur * 0.92
-            for _ in range(8):
-                start = random.uniform(lo, max(lo + 1, hi - ANALYSIS_LEN))
-                if all(abs(start - r) > 45 for r in used_regions):
-                    break
-        clip = os.path.join(workdir, "a%d.mp4" % attempt)
+    if os.environ.get("ST_VAD", "1") == "1":
         try:
-            P.extract(source["url"], start, ANALYSIS_LEN, clip)
+            span = 120.0
+            base = random.uniform(dur * 0.05, max(dur * 0.06, dur * 0.9 - span))
+            probe = os.path.join(workdir, "probe.mp4")
+            P.extract(source["url"], base, span, probe)
+            pwav = os.path.join(workdir, "probe.wav")
+            P.to_wav(probe, pwav)
+            ws = P.speech_windows(pwav)
+            print("vad windows: %d" % len(ws), flush=True)
         except Exception as e:
-            return None, "extract failed: %s" % e
-        w1, segs, laughs, cands, wav = analyse(clip, P.probe(clip)["duration"])
-        if not cands:
-            continue
-        chosen = pick(cands, clip, state, set(state.get("texts", [])))
-        if not chosen:
-            continue
-        clip5 = cut_window(clip, chosen, os.path.join(workdir, "clip5.mp4"))
-        marks = P.detect_logos(clip5)
-        if marks:
-            clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "clip5_clean.mp4"))
-        chunks = refine(clip5, chosen, workdir)
-        if not chunks:
-            print("window %d rejected, trying the next" % attempt, flush=True)
-            continue
-        best = (clip5, chosen, start, chunks, marks or [])
-        break
+            print("vad failed: %s" % e, flush=True)
+            ws = []
+        for k, (a, b) in enumerate(ws):
+            clip5 = os.path.join(workdir, "v%d.mp4" % k)
+            try:
+                P.extract(probe, a, b - a, clip5)
+            except Exception as e:
+                print("cut %d failed: %s" % (k, e), flush=True)
+                continue
+            marks = P.detect_logos(clip5)
+            if marks:
+                clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "v%dc.mp4" % k))
+            chunks, verified = refine(clip5, {"text": ""}, workdir)
+            if not chunks:
+                print("window %d rejected" % k, flush=True)
+                continue
+            chosen = {"text": verified or "", "score": 0.0, "reasons": ["vad"]}
+            best = (clip5, chosen, base + a, chunks, marks or [])
+            print("window %d accepted: %s" % (k, chosen["text"]), flush=True)
+            break
+
+    # Fallback: several random slices per source.
+    windows = int(os.environ.get("ST_WINDOWS", "6"))
+    if best is None:
+        for attempt in range(windows):
+            if region is not None and attempt == 0:
+                start = region
+            else:
+                lo, hi = dur * 0.08, dur * 0.92
+                for _ in range(8):
+                    start = random.uniform(lo, max(lo + 1, hi - ANALYSIS_LEN))
+                    if all(abs(start - r) > 45 for r in used_regions):
+                        break
+            clip = os.path.join(workdir, "a%d.mp4" % attempt)
+            try:
+                P.extract(source["url"], start, ANALYSIS_LEN, clip)
+            except Exception as e:
+                return None, "extract failed: %s" % e
+            w1, segs, laughs, cands, wav = analyse(clip, P.probe(clip)["duration"])
+            if not cands:
+                continue
+            chosen = pick(cands, clip, state, set(state.get("texts", [])))
+            if not chosen:
+                continue
+            clip5 = cut_window(clip, chosen, os.path.join(workdir, "clip5.mp4"))
+            marks = P.detect_logos(clip5)
+            if marks:
+                clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "clip5_clean.mp4"))
+            chunks, verified = refine(clip5, chosen, workdir)
+            if not chunks:
+                print("window %d rejected, trying the next" % attempt, flush=True)
+                continue
+            chosen["text"] = verified or chosen["text"]
+            best = (clip5, chosen, start, chunks, marks or [])
+            break
     if not best:
         return None, "every window failed the three-pass gate"
 
@@ -305,13 +341,13 @@ def style_upload(path, state=None, log=print):
             c["_clip"], [c["start"] + 0.5, (c["start"] + c["end"]) / 2, c["end"] - 0.4]))
         chosen = top[idx] if idx is not None else top[0]
         clip5 = cut_window(chosen["_clip"], chosen, os.path.join(workdir, "clip5.mp4"))
-        chunks = refine(clip5, chosen, workdir)
+        chunks, verified = refine(clip5, chosen, workdir)
         if not chunks:
             return None, "final pass disagreed with the window"
         out = os.path.join(workdir, "sticker.mp4")
         meas = P.build_sticker(clip5, chunks, out, workdir)
         ver = P.verify(out, chunks, workdir)
-        text = chosen["text"]
+        text = verified or chosen["text"]
         mode = "cut"
     if ver["failures"]:
         return None, "verify failed: %s" % ver["failures"]

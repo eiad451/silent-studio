@@ -680,6 +680,31 @@ def big_pass(audio, **kw):
     return text, segs
 
 
+def speech_windows(wav, lo=4.5, hi=5.0, max_windows=8, sr=16000):
+    """Windows that begin and end on a speech boundary.
+
+    A random slice cuts its first and last word differently in every pass, and
+    that shows up as a one-word disagreement out of nothing. A window that
+    starts and ends in silence has no such word.
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    audio = load_audio(wav)
+    segs = get_speech_timestamps(
+        audio, VadOptions(threshold=0.5, min_speech_duration_ms=250,
+                          min_silence_duration_ms=200, speech_pad_ms=0))
+    spans = [(s["start"] / float(sr), s["end"] / float(sr)) for s in segs]
+    out = []
+    for i in range(len(spans)):
+        for j in range(i, len(spans)):
+            a, b = spans[i][0], spans[j][1]
+            if b - a > hi:
+                break
+            if b - a >= lo:
+                out.append((round(a, 3), round(b, 3)))
+                break
+    return out[:max_windows]
+
+
 def three_way(wav):
     """Three decodings of large-v3-turbo. All must agree on every content word.
 
