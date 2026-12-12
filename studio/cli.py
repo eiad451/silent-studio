@@ -35,10 +35,7 @@ def main(argv=None):
             if tg is not None:
                 d["telegram"] = tg
             delivered.append(d)
-    try:
-        deliver.publish_gallery()
-    except Exception as e:
-        print("gallery failed:", e, file=sys.stderr)
+    # No public gallery: the library lives only in his own Drive.
 
     summary = {
         "made": [{"name": m["name"], "text": m["text"], "source": m["source"],
