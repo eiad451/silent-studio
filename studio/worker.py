@@ -99,28 +99,22 @@ def chunks_for(cand, offset=0.0):
 
 
 def refine(clip5, chosen, workdir):
-    """Wording from the big model, timing from the fast one."""
+    """Words only when three decodings agree on every content word.
+
+    Timing comes from the fast model; wording from the big one. A window whose
+    passes disagree is dropped, not patched: a garbled caption is worse than a
+    missing sticker.
+    """
     wav = os.path.join(workdir, "ref.wav")
     P.to_wav(clip5, wav)
-    fast = P.get_model(os.environ.get("ST_WHISPER_FINAL", "base"))
-    fast_words, _, _ = P.transcribe(wav, model=fast, beam=5)
-
-    words = fast_words
     try:
-        big_segs = P.transcribe_big(wav)
-        merged, agree = P.merge_words(big_segs, fast_words)
+        words, big_text, detail = P.three_way(wav)
     except Exception as e:
-        print("big model unavailable:", e, flush=True)
-        merged, agree = None, None
-    if merged and agree is not None:
-        if agree < float(os.environ.get("ST_AGREE_MIN", "0.40")):
-            return None
-        words = merged
-    elif fast_words:
-        want = [{"w": w} for w in chosen["text"].split()]
-        if P.agreement(want, fast_words) < float(os.environ.get("ST_AGREE_MIN", "0.40")):
-            return None
+        print("three-way failed: %s" % e, flush=True)
+        return None
     if not words:
+        print("rejected: passes disagree | big=%r fast=%r other=%r"
+              % (detail.get("big"), detail.get("fast"), detail.get("other")), flush=True)
         return None
     chunks = P.make_chunks(words, 0.0, P.WIN)
     if not chunks:

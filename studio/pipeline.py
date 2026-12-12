@@ -652,6 +652,42 @@ def get_big_model(size=None):
     return _big[size]
 
 
+STOP = {"في", "من", "يا", "على", "ان", "انه", "ال", "و", "ما", "هو", "هي"}
+
+
+def content_words(text):
+    """The words that carry meaning, normalized, punctuation stripped."""
+    out = []
+    for t in (text or "").split():
+        n = norm(t)
+        if n and n not in STOP:
+            out.append(n)
+    return out
+
+
+def three_way(wav):
+    """Three passes, three decodings. All must agree on every content word.
+
+    Returns (words, text, detail): words are the big model's words timed by the
+    fast model; (None, None, detail) means the passes disagreed, and detail
+    carries what each pass heard so a rejection can be explained.
+    """
+    fast = get_model(os.environ.get("ST_WHISPER_FINAL", "base"))
+    fast_words, _, _ = transcribe(wav, model=fast, beam=5)
+    other = get_model(os.environ.get("ST_WHISPER_MODEL2", "base"))
+    other_words, _, _ = transcribe(wav, model=other, beam=1, temperature=0.2)
+    big_segs = transcribe_big(wav)
+    big_text = " ".join(s["text"] for s in big_segs).strip()
+    a = content_words(big_text)
+    b = content_words(" ".join(w["w"] for w in fast_words))
+    c = content_words(" ".join(w["w"] for w in other_words))
+    detail = {"big": " ".join(a), "fast": " ".join(b), "other": " ".join(c)}
+    if len(a) < 2 or a != b or a != c:
+        return None, None, detail
+    merged, _ = merge_words(big_segs, fast_words)
+    return merged, big_text, detail
+
+
 def transcribe_big(wav):
     """Sentence-level text with coarse times, from the big model."""
     m = get_big_model()
