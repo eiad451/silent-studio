@@ -96,11 +96,25 @@ def get_model(size=None):
     return _model_cache[size]
 
 
+def load_audio(path, sr=16000):
+    """Read a 16 kHz mono wav as float32 in memory.
+
+    Handing faster-whisper a numpy array keeps PyAV out of the decode path,
+    which is what breaks on some hosts' ffmpeg builds.
+    """
+    import wave
+    with wave.open(path, "rb") as wf:
+        assert wf.getframerate() == sr, "expected %d Hz, got %d" % (sr, wf.getframerate())
+        data = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+    return data.astype(np.float32) / 32768.0
+
+
 def transcribe(wav, model=None, beam=5, temperature=0.0):
     """Word-level transcription. Returns (words, segments)."""
     model = model or get_model()
+    audio = load_audio(wav)
     segments, info = model.transcribe(
-        wav,
+        audio,
         language="ar",
         beam_size=beam,
         temperature=temperature,
