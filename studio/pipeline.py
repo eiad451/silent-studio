@@ -665,27 +665,54 @@ def content_words(text):
     return out
 
 
-def three_way(wav):
-    """Three passes, three decodings. All must agree on every content word.
+BIG_PASSES = (
+    {"temperature": 0.0, "no_context": True},
+    {"temperature": 0.2},
+    {"temperature": 0.4},
+)
 
-    Returns (words, text, detail): words are the big model's words timed by the
-    fast model; (None, None, detail) means the passes disagreed, and detail
-    carries what each pass heard so a rejection can be explained.
+
+def big_pass(audio, **kw):
+    m = get_big_model()
+    segs = m.transcribe(audio, language="ar", print_progress=False,
+                        print_realtime=False, **kw)
+    text = " ".join((s.text or "").strip() for s in segs).strip()
+    return text, segs
+
+
+def three_way(wav):
+    """Three decodings of large-v3-turbo. All must agree on every content word.
+
+    The small models are not part of the verdict - they hear film audio badly
+    and drag every window to a rejection. They only supply word timings.
+    Returns (words, text, detail); words is None when the passes disagree.
     """
-    fast = get_model(os.environ.get("ST_WHISPER_FINAL", "base"))
-    fast_words, _, _ = transcribe(wav, model=fast, beam=5)
-    other = get_model(os.environ.get("ST_WHISPER_MODEL2", "base"))
-    other_words, _, _ = transcribe(wav, model=other, beam=1, temperature=0.2)
-    big_segs = transcribe_big(wav)
-    big_text = " ".join(s["text"] for s in big_segs).strip()
-    a = content_words(big_text)
-    b = content_words(" ".join(w["w"] for w in fast_words))
-    c = content_words(" ".join(w["w"] for w in other_words))
-    detail = {"big": " ".join(a), "fast": " ".join(b), "other": " ".join(c)}
-    if len(a) < 2 or a != b or a != c:
+    audio = load_audio(wav)
+    texts, segs_all, used = [], [], []
+    for kw in BIG_PASSES:
+        try:
+            txt, segs = big_pass(audio, **kw)
+            texts.append(txt)
+            segs_all.append(segs)
+            used.append(kw)
+        except Exception as e:
+            print("pass failed %s: %s" % (kw, e), flush=True)
+    if len(texts) < len(BIG_PASSES):
+        return None, None, {"error": "only %d passes ran" % len(texts), "used": used}
+    cs = [content_words(x) for x in texts]
+    detail = {"pass%d" % i: " ".join(c) for i, c in enumerate(cs)}
+    if len(cs[0]) < 2 or any(c != cs[0] for c in cs[1:]):
         return None, None, detail
-    merged, _ = merge_words(big_segs, fast_words)
-    return merged, big_text, detail
+    try:
+        fast = get_model(os.environ.get("ST_WHISPER_FINAL", "base"))
+        fast_words, _, _ = transcribe(wav, model=fast, beam=5)
+    except Exception as e:
+        print("timing model unavailable: %s" % e, flush=True)
+        fast_words = []
+    merged, _ = merge_words(segs_all[0], fast_words)
+    if not merged:
+        return None, None, {"error": "no words to time"}
+    return merged, texts[0], detail
 
 
 def transcribe_big(wav):
@@ -721,7 +748,7 @@ def merge_words(big_segs, fast_words):
             w = len(t) / total * span
             big_words.append({"w": t, "start": s["start"] + acc, "end": s["start"] + acc + w})
             acc += w
-    if not big_words or not fast_words:
+    if not big_words:
         return None, 0.0
     a = [norm(x["w"]) for x in big_words]
     b = [norm(x["w"]) for x in fast_words]

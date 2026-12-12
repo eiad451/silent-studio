@@ -113,8 +113,7 @@ def refine(clip5, chosen, workdir):
         print("three-way failed: %s" % e, flush=True)
         return None
     if not words:
-        print("rejected: passes disagree | big=%r fast=%r other=%r"
-              % (detail.get("big"), detail.get("fast"), detail.get("other")), flush=True)
+        print("rejected: passes disagree | %r" % (detail,), flush=True)
         return None
     chunks = P.make_chunks(words, 0.0, P.WIN)
     if not chunks:
