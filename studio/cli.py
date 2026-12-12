@@ -1,0 +1,57 @@
+"""Command line entry point for the scheduled worker."""
+import argparse
+import json
+import os
+import sys
+
+from . import deliver, worker
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="silent-studio")
+    ap.add_argument("--count", type=int, default=3)
+    ap.add_argument("--query", default=None)
+    ap.add_argument("--mood", default=None)
+    ap.add_argument("--upload", default=None)
+    ap.add_argument("--no-deliver", action="store_true")
+    ap.add_argument("--json-out", default=None)
+    args = ap.parse_args(argv)
+
+    if args.upload:
+        item, err = worker.style_upload(args.upload)
+        made = [item] if item else []
+        errors = [err] if err else []
+    else:
+        made, errors = worker.make_batch(count=args.count, query=args.query, mood=args.mood)
+
+    delivered = []
+    if not args.no_deliver:
+        for m in made:
+            d = {}
+            drive = deliver.to_drive(m["file"], m["text"])
+            if drive is not None:
+                d["drive"] = drive
+            tg = deliver.to_telegram(m["file"], m["text"])
+            if tg is not None:
+                d["telegram"] = tg
+            delivered.append(d)
+    try:
+        deliver.publish_gallery()
+    except Exception as e:
+        print("gallery failed:", e, file=sys.stderr)
+
+    summary = {
+        "made": [{"name": m["name"], "text": m["text"], "source": m["source"],
+                  "measurements": m["measurements"]} for m in made],
+        "errors": errors,
+        "delivered": delivered,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=1)
+    return 0 if made else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

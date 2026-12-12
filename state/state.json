@@ -1,0 +1,72 @@
+{
+ "sources": {
+  "20250601_20250601_1426": {
+   "regions": [
+    1509.8,
+    1500.0
+   ],
+   "title": "الكيف",
+   "last_used": "20261212-075023"
+  }
+ },
+ "texts": [
+  "اسمكسخصوكوعيستفعبيابنالكيبهبشانتاالليمسامينياصطه",
+  "وتكيفنعمقداقتربولابلاش"
+ ],
+ "stickers": [
+  {
+   "name": "20261212-075023-keif2.mp4",
+   "text": "وتكيف نعم قد اقترب ولا بلاش",
+   "source": "الكيف",
+   "made_at": "20261212-075023",
+   "measurements": {
+    "gain_db": -0.67,
+    "crf": 24,
+    "size": 308690,
+    "lufs": -15.7,
+    "true_peak": -3.2,
+    "duration": 5.0,
+    "width": 640,
+    "height": 452
+   },
+   "checks": {
+    "duration": 5.0,
+    "size": 308690,
+    "width": 640,
+    "height": 452,
+    "has_audio": true,
+    "failures": [],
+    "audio_onset": 0.5,
+    "final_agreement": 0.851,
+    "sync_drift": 0.0
+   }
+  },
+  {
+   "name": "20261212-075004-keif.mp4",
+   "text": "اسمك سخصوك وعيستفع بيابن الكيبة بشانتا اللي مساميني اصطه",
+   "source": "الكيف",
+   "made_at": "20261212-075004",
+   "measurements": {
+    "gain_db": -2.59,
+    "crf": 24,
+    "size": 320383,
+    "lufs": -16.1,
+    "true_peak": -3.7,
+    "duration": 5.0,
+    "width": 640,
+    "height": 452
+   },
+   "checks": {
+    "duration": 5.0,
+    "size": 320383,
+    "width": 640,
+    "height": 452,
+    "has_audio": true,
+    "failures": [],
+    "audio_onset": 0.54,
+    "final_agreement": 0.608,
+    "sync_drift": -0.09
+   }
+  }
+ ]
+}

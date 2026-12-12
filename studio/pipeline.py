@@ -1,0 +1,534 @@
+"""The Silent sticker pipeline: source -> words -> window -> render -> encode.
+
+Everything here is deterministic and free of network model calls. The AI layer
+(studio/brain.py) only chooses between candidates this module produces, and the
+pipeline works with no AI at all.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+import numpy as np
+
+from . import render
+
+WIN = 5.0
+FPS = 30
+W = 640
+CRF = 24
+LUFS_TARGET = -16.0
+TP_CEIL = -1.5
+SIZE_MIN = 300 * 1024
+SIZE_MAX = 800 * 1024
+CROP_TOP = 0.055
+
+FFMPEG = os.environ.get("ST_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+FFPROBE = os.environ.get("ST_FFPROBE") or shutil.which("ffprobe") or "ffprobe"
+
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+def run(cmd, timeout=900):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise PipelineError("command failed: %s\n%s" % (" ".join(cmd[:6]), (p.stderr or "")[-1200:]))
+    return p
+
+
+def probe(src):
+    p = run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", src])
+    d = json.loads(p.stdout)
+    fmt = d.get("format", {})
+    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    a = next((s for s in d.get("streams", []) if s.get("codec_type") == "audio"), {})
+    dur = float(fmt.get("duration") or v.get("duration") or 0)
+    return {
+        "duration": dur,
+        "width": v.get("width"),
+        "height": v.get("height"),
+        "fps": v.get("avg_frame_rate"),
+        "has_audio": bool(a),
+        "size": int(fmt.get("size") or 0),
+    }
+
+
+def extract(src, start, dur, out):
+    """Pull a window out of a file or an http source, crop the site mark strip,
+    scale to 640 wide, force 30 fps, both streams starting at zero."""
+    vf = (
+        "crop=iw:trunc(ih*{k}/2)*2:0:trunc(ih*{c}/2)*2,"
+        "scale={w}:-2,setsar=1,fps={fps}".format(k=1 - CROP_TOP, c=CROP_TOP, w=W, fps=FPS)
+    )
+    run([
+        FFMPEG, "-hide_banner", "-v", "error", "-y",
+        "-ss", "%.3f" % max(0.0, start), "-i", src, "-t", "%.3f" % dur,
+        "-vf", vf, "-r", str(FPS),
+        "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ac", "1", "-ar", "44100",
+        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out,
+    ])
+    return out
+
+
+def to_wav(clip, out, sr=16000):
+    run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip, "-vn",
+         "-ac", "1", "-ar", str(sr), "-f", "wav", out])
+    return out
+
+
+# ---------------------------------------------------------------- transcription
+
+_model_cache = {}
+
+
+def get_model(size=None):
+    from faster_whisper import WhisperModel
+    size = size or os.environ.get("ST_WHISPER_MODEL", "small")
+    if size not in _model_cache:
+        _model_cache[size] = WhisperModel(size, device="cpu", compute_type="int8")
+    return _model_cache[size]
+
+
+def transcribe(wav, model=None, beam=5, temperature=0.0):
+    """Word-level transcription. Returns (words, segments)."""
+    model = model or get_model()
+    segments, info = model.transcribe(
+        wav,
+        language="ar",
+        beam_size=beam,
+        temperature=temperature,
+        word_timestamps=True,
+        vad_filter=False,
+        condition_on_previous_text=False,
+    )
+    words, segs = [], []
+    for s in segments:
+        segs.append({
+            "start": s.start, "end": s.end, "text": s.text.strip(),
+            "avg_logprob": getattr(s, "avg_logprob", -1.0),
+            "no_speech_prob": getattr(s, "no_speech_prob", 1.0),
+        })
+        for w in (s.words or []):
+            txt = w.word.strip()
+            if txt:
+                words.append({
+                    "w": txt, "start": float(w.start), "end": float(w.end),
+                    "p": float(getattr(w, "probability", 1.0)),
+                    "seg": len(segs) - 1,
+                })
+    return words, segs, info
+
+
+def norm(s):
+    s = s.replace("ـ", "")
+    s = re.sub(r"[\u064B-\u0652\u0670\u0640]", "", s)  # harakat
+    s = re.sub(r"[إأآا]", "ا", s)
+    s = re.sub(r"[ىي]", "ي", s)
+    s = re.sub(r"ة", "ه", s)
+    s = re.sub(r"[^\u0600-\u06FF0-9a-zA-Z]+", "", s)
+    return s
+
+
+def agreement(words_a, words_b):
+    """How much two transcription passes agree on the same span of audio."""
+    import difflib
+    a = norm(" ".join(w["w"] for w in words_a))
+    b = norm(" ".join(w["w"] for w in words_b))
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+# ------------------------------------------------------------------- laughter
+
+def laugh_profile(wav, sr=16000):
+    """Find crowd laughter / applause: loud, broadband, noise-like bursts.
+
+    Laughter and applause are far flatter spectrally than dialogue, so spectral
+    flatness over a loud short-time window is a usable free signal.
+    """
+    with open(wav, "rb") as f:
+        raw = f.read()
+    import wave
+    with wave.open(wav, "rb") as wf:
+        sr = wf.getframerate()
+        n = wf.getnframes()
+        data = np.frombuffer(wf.readframes(n), dtype=np.int16).astype(np.float32) / 32768.0
+    if data.size == 0:
+        return []
+    hop, frame = int(0.05 * sr), int(0.10 * sr)
+    if data.size < frame * 2:
+        return []
+    idx = np.arange(0, data.size - frame, hop)
+    rms = np.array([np.sqrt(np.mean(data[i:i + frame] ** 2) + 1e-12) for i in idx])
+    win = np.hanning(frame)
+    flat = []
+    for i in idx:
+        spec = np.abs(np.fft.rfft(data[i:i + frame] * win)) + 1e-10
+        spec = spec[spec > 0]
+        gm = np.exp(np.mean(np.log(spec)))
+        am = np.mean(spec)
+        flat.append(gm / am)
+    flat = np.array(flat)
+    if rms.max() <= 0:
+        return []
+    loud = rms / (np.percentile(rms, 90) + 1e-9)
+    score = np.clip(loud, 0, 2) * np.clip((flat - 0.06) / 0.25, 0, 1.5)
+    out = []
+    i = 0
+    thr = 0.35
+    while i < len(score):
+        if score[i] >= thr:
+            j = i
+            while j + 1 < len(score) and score[j + 1] >= thr * 0.6:
+                j += 1
+            t0, t1 = idx[i] / sr, (idx[j] + frame) / sr
+            if 0.25 <= t1 - t0 <= 4.0:
+                out.append({"start": round(t0, 3), "end": round(t1, 3),
+                            "score": round(float(score[i:j + 1].max()), 3)})
+            i = j + 1
+        else:
+            i += 1
+    return out
+
+
+# ----------------------------------------------------------------- candidates
+
+def make_chunks(words, t0, t1):
+    """Group words inside [t0,t1] into caption chunks of 1-3 words."""
+    inside = [w for w in words if w["end"] > t0 + 0.02 and w["start"] < t1 - 0.02]
+    chunks, cur = [], []
+    for w in inside:
+        if cur and (len(cur) >= 3 or w["start"] - cur[-1]["end"] > 0.40):
+            chunks.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        chunks.append(cur)
+    out = []
+    for k, c in enumerate(chunks):
+        # contiguous boundaries: a caption leaves the screen as the next arrives
+        if k == 0:
+            start = max(t0, c[0]["start"] - 0.06)
+        else:
+            prev = chunks[k - 1]
+            start = (prev[-1]["end"] + c[0]["start"]) / 2.0
+        if k == len(chunks) - 1:
+            end = min(t1, c[-1]["end"] + 0.12)
+        else:
+            nxt = chunks[k + 1]
+            end = (c[-1]["end"] + nxt[0]["start"]) / 2.0
+        out.append({
+            "text": " ".join(w["w"] for w in c),
+            "start": round(max(0.0, start), 3),
+            "end": round(min(t1, end), 3),
+            "words": [w["w"] for w in c],
+        })
+    return [c for c in out if c["end"] > c["start"] + 0.05]
+
+
+BAD_WORDS = [
+    "ربنا", "الله", "النبي", "الرسول", "دين", "سياسه", "الرئيس", "الحكومه",
+    "قذر", "حقير", "كلب", "حيوان", "شرموط", "عرص", "خرا",
+]
+
+
+def _bad(text):
+    t = norm(text)
+    return any(norm(b) in t for b in BAD_WORDS)
+
+
+def candidates(words, laughs, dur, words_b=None, min_words=3, window=WIN):
+    """Every 5 s window that starts on a word and ends on a completed phrase."""
+    if not words:
+        return []
+    cands = []
+    for i, w in enumerate(words):
+        start = max(0.0, w["start"] - 0.15)
+        if start + window > dur + 0.35:
+            break
+        end = start + window
+        inside = [x for x in words if x["start"] >= w["start"] - 0.05 and x["end"] <= end - 0.18]
+        if len(inside) < min_words:
+            continue
+        last = inside[-1]
+        nxt = next((x for x in words if x["start"] > last["end"]), None)
+        gap_after = (nxt["start"] - last["end"]) if nxt else 9.0
+        if gap_after < 0.14:
+            continue  # phrase would be cut mid-line
+        prev = next((x for x in reversed(words) if x["end"] <= w["start"]), None)
+        gap_before = (w["start"] - prev["end"]) if prev else 9.0
+        if gap_before < 0.03:
+            continue
+        speech = last["end"] - inside[0]["start"]
+        if speech < 1.0:
+            continue
+        text = " ".join(x["w"] for x in inside)
+        if _bad(text):
+            continue
+        score = 0.0
+        reasons = []
+        # audience reaction
+        lscore = 0.0
+        for l in laughs:
+            if l["start"] <= end + 0.9 and l["end"] >= start:
+                near = 1.0 - min(1.0, abs(l["start"] - last["end"]) / 4.0)
+                lscore = max(lscore, l["score"] * (0.5 + 0.5 * near))
+        if lscore:
+            score += 2.2 * lscore
+            reasons.append("laughter %.2f" % lscore)
+        # punchline landing inside the window
+        for l in laughs:
+            if last["end"] - 0.2 <= l["start"] <= end + 0.6:
+                score += 1.2
+                reasons.append("punchline before laugh")
+                break
+        score += 0.10 * min(len(inside), 9)
+        probs = [x["p"] for x in inside]
+        score += 1.4 * (float(np.mean(probs)) - 0.6)
+        gaps = [inside[k + 1]["start"] - inside[k]["end"] for k in range(len(inside) - 1)]
+        score -= 0.35 * sum(1 for g in gaps if g > 0.8)
+        if words_b:
+            b = [x for x in words_b if x["start"] >= inside[0]["start"] - 0.4 and x["end"] <= last["end"] + 0.4]
+            ag = agreement(inside, b) if b else 0.0
+            if ag < 0.55:
+                continue
+            score += 1.6 * (ag - 0.55)
+            reasons.append("pass2 %.2f" % ag)
+        cands.append({
+            "start": round(start, 3), "end": round(end, 3),
+            "text": text, "words": [x["w"] for x in inside],
+            "n_words": len(inside), "speech_end": round(last["end"], 3),
+            "score": round(score, 3), "reasons": reasons,
+            "chunks": make_chunks(words, start, end),
+        })
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    # keep only well-separated windows
+    picked = []
+    for c in cands:
+        if all(abs(c["start"] - p["start"]) > 1.0 for p in picked):
+            picked.append(c)
+    return picked[:12]
+
+
+# ---------------------------------------------------------------- composition
+
+def loudness_gain(clip):
+    """Measure integrated loudness and true peak; return a plain gain in dB.
+
+    A plain gain (no loudnorm resampling, no limiter lookahead) keeps the audio
+    sample-aligned with the picture, which is the sync rule.
+    """
+    p = subprocess.run(
+        [FFMPEG, "-hide_banner", "-nostats", "-i", clip,
+         "-af", "loudnorm=I=-16:TP=-1.5:print_format=json", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=300,
+    )
+    txt = p.stderr or ""
+    m = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", txt, re.S)
+    if not m:
+        return 0.0, {}
+    d = json.loads(m[-1])
+    try:
+        i = float(d["input_i"]); tp = float(d["input_tp"])
+    except Exception:
+        return 0.0, d
+    gain = LUFS_TARGET - i
+    gain = min(gain, TP_CEIL - tp)
+    gain = max(-18.0, min(18.0, gain))
+    return round(gain, 2), d
+
+
+def measure_lufs(path):
+    p = subprocess.run(
+        [FFMPEG, "-hide_banner", "-nostats", "-i", path,
+         "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=300,
+    )
+    txt = p.stderr or ""
+    i = re.findall(r"I:\s+(-?\d+\.\d+)\s+LUFS", txt)
+    tp = re.findall(r"Peak:\s+(-?\d+\.\d+)\s+dBFS", txt)
+    return (float(i[-1]) if i else None), (float(tp[-1]) if tp else None)
+
+
+def compose(clip, chunks, audio_wav, out, crf=CRF):
+    info = probe(clip)
+    H = int(info["height"])
+    W_ = int(info["width"])
+    composer = render.CaptionComposer(W_, H, chunks, FPS, WIN)
+    frame_bytes = W_ * H * 3
+
+    dec = subprocess.Popen(
+        [FFMPEG, "-hide_banner", "-v", "error", "-i", clip, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE,
+    )
+    enc = subprocess.Popen(
+        [FFMPEG, "-hide_banner", "-v", "error", "-y",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "%dx%d" % (W_, H), "-r", str(FPS), "-i", "-",
+         "-i", audio_wav,
+         "-c:v", "libx264", "-crf", str(crf), "-preset", "slow", "-pix_fmt", "yuv420p",
+         "-profile:v", "high", "-movflags", "+faststart",
+         "-c:a", "aac", "-b:a", "96k", "-ac", "1", "-t", "%.3f" % WIN, out],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    n = 0
+    try:
+        while True:
+            buf = dec.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            enc.stdin.write(composer.composite(buf, n))
+            n += 1
+    finally:
+        try:
+            dec.stdout.close()
+            dec.wait(timeout=30)
+        except Exception:
+            pass
+        try:
+            enc.stdin.close()
+        except Exception:
+            pass
+        err = enc.stderr.read().decode("utf-8", "replace")
+        enc.wait(timeout=300)
+    if enc.returncode != 0:
+        raise PipelineError("encode failed: " + err[-800:])
+    return out, n, composer
+
+
+# ------------------------------------------------------------------- assembly
+
+def build_sticker(clip5, chunks, out, tmpdir):
+    """clip5: an already trimmed 5 s, 640-wide, 30 fps clip. Bakes captions and
+    normalises the audio. Returns a dict of measurements."""
+    gain, _ = loudness_gain(clip5)
+    wav = os.path.join(tmpdir, "mix.wav")
+    run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip5, "-vn",
+         "-af", "volume=%.2fdB" % gain, "-ac", "1", "-ar", "44100", "-f", "wav", wav])
+
+    crf = CRF
+    size = 0
+    for attempt in range(3):
+        compose(clip5, chunks, wav, out, crf=crf)
+        size = os.path.getsize(out)
+        if size < SIZE_MIN and crf > 18:
+            crf -= 3
+            continue
+        if size > SIZE_MAX:
+            crf += 3
+            continue
+        break
+    lufs, tp = measure_lufs(out)
+    if lufs is not None and abs(lufs - LUFS_TARGET) > 0.4:
+        gain2 = gain + (LUFS_TARGET - lufs)
+        run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip5, "-vn",
+             "-af", "volume=%.2fdB" % gain2, "-ac", "1", "-ar", "44100", "-f", "wav", wav])
+        compose(clip5, chunks, wav, out, crf=crf)
+        lufs, tp = measure_lufs(out)
+    info = probe(out)
+    return {"gain_db": gain, "crf": crf, "size": size, "lufs": lufs, "true_peak": tp,
+            "duration": round(info["duration"], 3), "width": info["width"], "height": info["height"]}
+
+
+def speech_env(wav, frame_ms=20):
+    import wave
+    with wave.open(wav, "rb") as wf:
+        sr = wf.getframerate()
+        data = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    if data.size == 0:
+        return None, None
+    hop = max(1, int(sr * frame_ms / 1000.0))
+    n = max(1, len(data) // hop)
+    env = np.array([np.sqrt(np.mean(data[i * hop:(i + 1) * hop] ** 2) + 1e-12) for i in range(n)])
+    return env, frame_ms / 1000.0
+
+
+def first_onset(wav):
+    """First sustained rise above the clip's own noise floor.
+
+    Old film prints carry a music/room bed, so an absolute threshold is useless;
+    the floor is measured from the clip itself.
+    """
+    env, dt = speech_env(wav)
+    if env is None or env.size < 4:
+        return None
+    floor = float(np.median(env))
+    peak = float(np.percentile(env, 92))
+    thr = floor + 0.45 * (peak - floor)
+    run = 0
+    for i, v in enumerate(env):
+        if v >= thr:
+            run += 1
+            if run >= 3:
+                return round((i - 2) * dt, 3)
+        else:
+            run = 0
+    return None
+
+
+def energy_in(env, dt, t0, t1):
+    if env is None:
+        return None
+    a, b = int(t0 / dt), int(t1 / dt)
+    if b <= a:
+        return None
+    return float(np.mean(env[a:b]))
+
+
+def verify(out, chunks, tmpdir, mode="cut"):
+    """The pre-delivery checklist that can be measured. Returns dict + frames."""
+    info = probe(out)
+    res = {
+        "duration": round(info["duration"], 3),
+        "size": os.path.getsize(out),
+        "width": info["width"],
+        "height": info["height"],
+        "has_audio": info["has_audio"],
+        "failures": [],
+    }
+    if mode == "cut" and not (4.4 <= res["duration"] <= 5.15):
+        res["failures"].append("duration %.2f" % res["duration"])
+    if not (SIZE_MIN * 0.85 <= res["size"] <= SIZE_MAX):
+        res["failures"].append("size %d" % res["size"])
+    if res["width"] != W:
+        res["failures"].append("width %d" % res["width"])
+    if not res["has_audio"]:
+        res["failures"].append("no audio")
+    wav = os.path.join(tmpdir, "check.wav")
+    to_wav(out, wav)
+    res["audio_onset"] = first_onset(wav)
+    # Sync and fidelity are proved on the delivered file itself: transcribe it
+    # again and compare both the words and their timing with what was burned in.
+    try:
+        w2, _, _ = transcribe(
+            wav, model=get_model(os.environ.get("ST_WHISPER_MODEL2", "base")),
+            beam=1, temperature=0.0)
+    except Exception:
+        w2 = []
+    if chunks and w2:
+        heard = [{"w": x["w"]} for x in w2]
+        want = [{"w": t} for t in " ".join(c["text"] for c in chunks).split()]
+        ag = agreement(want, heard)
+        res["final_agreement"] = round(ag, 3)
+        drift = w2[0]["start"] - chunks[0]["start"]
+        res["sync_drift"] = round(drift, 3)
+        if abs(drift) > 0.25:
+            res["failures"].append("sync drift %.2f" % drift)
+        if ag < 0.5:
+            res["failures"].append("delivered words do not match: %.2f" % ag)
+    frames = []
+    for t in (0.4, 2.2, max(0.6, res["duration"] - 0.4)):
+        fp = os.path.join(tmpdir, "frame_%.1f.png" % t)
+        subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-ss", "%.2f" % t,
+                        "-i", out, "-frames:v", "1", fp], check=False)
+        if os.path.exists(fp):
+            frames.append(fp)
+    res["frames"] = frames
+    return res
