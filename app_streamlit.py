@@ -29,6 +29,9 @@ CSS = """
       opacity:.85; margin-bottom: 18px}
   [data-testid="stChatMessage"] {background: transparent; padding: .35rem 0;}
   #MainMenu, footer, header {visibility: hidden;}
+  [data-testid="stVideo"] {display:flex; justify-content:center; background:transparent !important}
+  [data-testid="stVideo"] video {width:260px !important; height:260px !important;
+      object-fit:cover !important; border-radius:16px; background:#000}
   .clip {display:flex; flex-direction:column; align-items:center; gap:8px; margin:6px 0 2px}
   .clip video {width:260px; height:260px; object-fit:cover; border-radius:16px;
                background:#000; display:block}
@@ -55,11 +58,7 @@ def main():
         st.session_state.hist = []
     if "boot" not in st.session_state:
         st.session_state.boot = True
-        items = gallery().get("items", [])[:3]
-        if items:
-            st.session_state.hist.append(("assistant", "الشغل الجديد جاهز.", items))
-        else:
-            st.session_state.hist.append(("assistant", "تمام، اكتب عايز إيه.", []))
+        st.session_state.hist.append(("assistant", "تمام، اكتب عايز إيه.", []))
 
     for role, text, files in st.session_state.hist:
         with st.chat_message(role):
@@ -97,7 +96,7 @@ def main():
         with st.spinner("بشتغل…"):
             item, err = worker.style_upload(tmp)
         if item:
-            url = deliver.publish_to_repo(item)
+            url = None
             st.session_state.hist.append(("assistant", "خد.", [url or item["file"]]))
         else:
             st.session_state.hist.append(("assistant", "الفيديو ده مش طالع منه حاجة. ابعت جزء فيه الكلام.", []))
@@ -123,9 +122,7 @@ def main():
         if not made:
             st.session_state.hist.append(("assistant", "مفيش مشهد نضف دلوقتي.", []))
         else:
-            urls = []
-            for m in made:
-                urls.append(deliver.publish_to_repo(m) or m["file"])
+            urls = [m["file"] for m in made]
             st.session_state.hist.append(("assistant", brain.reply(msg, made) or "خد.", urls))
     st.rerun()
 
