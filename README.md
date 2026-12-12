@@ -17,6 +17,7 @@ Rakkas, adds the «S i l e n t» mark, normalises the audio to -16 LUFS and hand
 back an H.264 file that WhatsApp takes as a voice sticker.
 
 Everything runs on free infrastructure, with no card and nothing that expires.
+Site: https://silent-ink.pages.dev
 
 ## What lives where
 
