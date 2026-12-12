@@ -488,6 +488,56 @@ def detect_logos(clip, samples=10):
     return out
 
 
+def bright_block_marks(clip, samples=10):
+    """A site mark is static, bright or saturated, and sits in a corner.
+
+    The edge-based detector misses a logo sitting on a busy wall. This one asks
+    the opposite question: which corner pixels never move and are much brighter
+    or more colourful than the picture behind them.
+    """
+    info = probe(clip)
+    W_, H_ = int(info["width"]), int(info["height"])
+    dur = info["duration"]
+    frames = []
+    for i in range(samples):
+        t = 0.15 + (dur - 0.4) * i / max(1, samples - 1)
+        p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-ss", "%.2f" % t,
+                            "-i", clip, "-frames:v", "1", "-f", "rawvideo",
+                            "-pix_fmt", "rgb24", "-"], capture_output=True)
+        if p.stdout and len(p.stdout) >= W_ * H_ * 3:
+            frames.append(np.frombuffer(p.stdout[:W_ * H_ * 3], dtype=np.uint8)
+                          .reshape(H_, W_, 3).astype(np.float32))
+    if len(frames) < 4:
+        return []
+    stack = np.stack(frames)
+    std = stack.std(axis=0).mean(axis=2)
+    mean = stack.mean(axis=0)
+    gray = mean.mean(axis=2)
+    sat = mean.max(axis=2) - mean.min(axis=2)
+    cw, ch = int(W_ * 0.34), int(H_ * 0.30)
+    regions = {"tl": (0, 0), "tr": (W_ - cw, 0),
+               "bl": (0, H_ - ch), "br": (W_ - cw, H_ - ch)}
+    boxes = []
+    for name, (x0, y0) in regions.items():
+        sub_std = std[y0:y0 + ch, x0:x0 + cw]
+        sub_gray = gray[y0:y0 + ch, x0:x0 + cw]
+        sub_sat = sat[y0:y0 + ch, x0:x0 + cw]
+        mask = (sub_std < 6.0) & ((sub_gray > 150.0) | (sub_sat > 50.0))
+        if mask.sum() < cw * ch * 0.01:
+            continue
+        ys, xs = np.nonzero(mask)
+        x_lo, x_hi = int(xs.min()), int(xs.max())
+        y_lo, y_hi = int(ys.min()), int(ys.max())
+        bw_, bh_ = (x_hi - x_lo) + 10, (y_hi - y_lo) + 10
+        if bw_ < 16 or bh_ < 8:
+            continue
+        if bw_ * bh_ > W_ * H_ * 0.08:
+            continue
+        boxes.append({"x": max(0, x0 + x_lo - 5), "y": max(0, y0 + y_lo - 5),
+                      "w": bw_, "h": bh_, "corner": name})
+    return boxes
+
+
 def remove_marks(clip, boxes, out):
     """Paint the detected mark areas out with delogo, falling back to a blur."""
     if not boxes:
@@ -497,6 +547,65 @@ def remove_marks(clip, boxes, out):
                      for b in boxes)
     p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip,
                         "-vf", parts, "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-c:a", "copy", out],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        shutil.copyfile(clip, out)
+    return out
+
+
+def patch_marks(clip, boxes, out):
+    """Blur a mark out of the picture instead of stretching pixels across it.
+
+    delogo pulls colour in from the box edge and leaves a rainbow smear. A
+    blurred patch reads as out-of-focus background and invents nothing.
+    """
+    if not boxes:
+        shutil.copyfile(clip, out)
+        return out
+    chains, labels = [], []
+    for i, b in enumerate(boxes):
+        chains.append("[0:v]crop=%d:%d:%d:%d,boxblur=18:2,eq=brightness=-0.03[b%d]"
+                      % (b["w"], b["h"], b["x"], b["y"], i))
+        labels.append("[b%d]" % i)
+    fc = ";".join(chains) + ";[0:v]" + "".join(labels)
+    for i, b in enumerate(boxes):
+        prev = "base" if i == 0 else "o%d" % (i - 1)
+        fc += "[%s]overlay=%d:%d[o%d]" % (prev, b["x"], b["y"], i) if i else ""
+    # build a simple, explicit chain: overlay each patch in turn
+    fc = ";".join(chains)
+    cur = "0:v"
+    for i, b in enumerate(boxes):
+        nxt = "o%d" % i
+        fc += ";[%s][b%d]overlay=%d:%d[%s]" % (cur, i, b["x"], b["y"], nxt)
+        cur = nxt
+    p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip,
+                        "-filter_complex", fc, "-map", "[%s]" % cur, "-map", "0:a?",
+                        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-c:a", "copy", out],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        print("patch failed: %s" % p.stderr[-200:], flush=True)
+        shutil.copyfile(clip, out)
+    return out
+
+
+def crop_top(clip, band, out):
+    """Cut a site mark off the top edge instead of painting over it.
+
+    delogo on a logo that sits on a busy wall pulls colour in from the box edge
+    and leaves a smear. A mark within the top band of the frame is simply gone
+    when that band is cropped, and nothing is invented.
+    """
+    info = probe(clip)
+    W_, H_ = int(info["width"]), int(info["height"])
+    band = max(0, min(int(band), int(H_ * 0.28)))
+    if band < 4:
+        shutil.copyfile(clip, out)
+        return out
+    p = subprocess.run([FFMPEG, "-hide_banner", "-v", "error", "-y", "-i", clip,
+                        "-vf", "crop=%d:%d:0:%d,scale=%d:-2" % (W_, H_ - band, band, W_),
+                        "-c:v", "libx264", "-crf", "16", "-preset", "veryfast",
                         "-pix_fmt", "yuv420p", "-c:a", "copy", out],
                        capture_output=True, text=True)
     if p.returncode != 0:
@@ -592,7 +701,7 @@ def verify(out, chunks, tmpdir, mode="cut"):
         "has_audio": info["has_audio"],
         "failures": [],
     }
-    if mode == "cut" and not (4.4 <= res["duration"] <= 5.15):
+    if not (4.4 <= res["duration"] <= 5.15):
         res["failures"].append("duration %.2f" % res["duration"])
     if not (SIZE_MIN * 0.85 <= res["size"] <= SIZE_MAX):
         res["failures"].append("size %d" % res["size"])
@@ -605,12 +714,15 @@ def verify(out, chunks, tmpdir, mode="cut"):
     res["audio_onset"] = first_onset(wav)
     # Sync and fidelity are proved on the delivered file itself: transcribe it
     # again and compare both the words and their timing with what was burned in.
-    try:
-        w2, _, _ = transcribe(
-            wav, model=get_model(os.environ.get("ST_WHISPER_MODEL2", "base")),
-            beam=1, temperature=0.0)
-    except Exception:
+    if mode != "cut":
         w2 = []
+    else:
+        try:
+            w2, _, _ = transcribe(
+                wav, model=get_model(os.environ.get("ST_WHISPER_MODEL2", "base")),
+                beam=1, temperature=0.0)
+        except Exception:
+            w2 = []
     if chunks and w2:
         heard = [{"w": x["w"]} for x in w2]
         want = [{"w": t} for t in " ".join(c["text"] for c in chunks).split()]

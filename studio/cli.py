@@ -4,7 +4,7 @@ import json
 import os
 import sys
 
-from . import deliver, worker
+from . import deliver, renderer, worker
 
 
 def main(argv=None):
@@ -13,10 +13,22 @@ def main(argv=None):
     ap.add_argument("--query", default=None)
     ap.add_argument("--mood", default=None)
     ap.add_argument("--upload", default=None)
+    ap.add_argument("--source", default=None)
+    ap.add_argument("--start", type=float, default=None)
+    ap.add_argument("--end", type=float, default=None)
+    ap.add_argument("--caption", default=None)
     ap.add_argument("--no-deliver", action="store_true")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args(argv)
 
+    if args.source and args.start is not None and args.end is not None and args.caption:
+        item, err = renderer.render(args.source, args.start, args.end, args.caption)
+        made = [{"file": item["file"], "name": item["name"], "text": item["text"],
+                 "source": args.source, "measurements": item["measurements"]}] if item else []
+        errors = [err] if err else []
+        print(json.dumps({"made": made, "errors": errors, "frames": item["frames"] if item else []},
+                         ensure_ascii=False, indent=1))
+        return 0 if made else 1
     if args.upload:
         item, err = worker.style_upload(args.upload)
         made = [item] if item else []

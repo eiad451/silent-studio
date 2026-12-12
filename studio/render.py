@@ -10,6 +10,7 @@ Rules from the pipeline spec that this file enforces:
 """
 import os
 import numpy as np
+import os
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -160,8 +161,10 @@ class CaptionComposer:
         self.band_h = band_h
         self.band = make_band(W, H, band_h)
         self.band_y = H - band_h
-        self.mark = render_mark(H)
-        self.mark_xy = (MARK_MARGIN, H - MARK_MARGIN - self.mark.height)
+        # No mark of ours on the clip: his rule is that no site or channel mark
+        # appears anywhere, and that includes ours. ST_MARK=1 restores it.
+        self.mark = render_mark(H) if os.environ.get("ST_MARK", "0") == "1" else None
+        self.mark_xy = (MARK_MARGIN, H - MARK_MARGIN - (self.mark.height if self.mark else 0))
 
         self.blocks = []
         for c in chunks:
@@ -176,7 +179,8 @@ class CaptionComposer:
     def _static_overlay(self):
         ov = Image.new("RGBA", (self.W, self.H), (0, 0, 0, 0))
         ov.alpha_composite(self.band, (0, self.band_y))
-        ov.alpha_composite(self.mark, self.mark_xy)
+        if self.mark is not None:
+            ov.alpha_composite(self.mark, self.mark_xy)
         return ov
 
     def composite(self, rgb_bytes, n):
