@@ -96,8 +96,11 @@ def main():
         with st.spinner("بشتغل…"):
             item, err = worker.style_upload(tmp)
         if item:
-            url = None
-            st.session_state.hist.append(("assistant", "خد.", [url or item["file"]]))
+            d = deliver.to_drive(item["file"], caption=item.get("caption") or "")
+            note = "خد."
+            if d and d.get("ok") and d.get("url"):
+                note += "\n\nمحفوظ في درايف: " + d["url"]
+            st.session_state.hist.append(("assistant", note, [item["file"]]))
         else:
             st.session_state.hist.append(("assistant", "الفيديو ده مش طالع منه حاجة. ابعت جزء فيه الكلام.", []))
         st.rerun()
@@ -123,7 +126,15 @@ def main():
             st.session_state.hist.append(("assistant", "مفيش مشهد نضف دلوقتي.", []))
         else:
             urls = [m["file"] for m in made]
-            st.session_state.hist.append(("assistant", brain.reply(msg, made) or "خد.", urls))
+            saved = []
+            for m in made:
+                d = deliver.to_drive(m["file"], caption=m.get("caption") or "")
+                if d and d.get("ok") and d.get("url"):
+                    saved.append(d["url"])
+            note = brain.reply(msg, made) or "خد."
+            if saved:
+                note += "\n\nمحفوظ في درايف: " + " · ".join(saved)
+            st.session_state.hist.append(("assistant", note, urls))
     st.rerun()
 
 
