@@ -95,3 +95,59 @@ def publish_gallery(state_path=None, docs_dir=None):
     with open(os.path.join(docs_dir, "gallery.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     return manifest
+
+
+# --------------------------------------------------------- keep the gallery
+
+GH_API = "https://api.github.com/repos/%s/contents/%s"
+
+
+def _gh_put(repo, path, data_bytes, token, message):
+    import base64
+    url = GH_API % (repo, path)
+    req = urllib.request.Request(url, headers={
+        "Authorization": "token " + token, "Accept": "application/vnd.github+json",
+        "User-Agent": "silent-studio"})
+    sha = None
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            sha = json.loads(r.read().decode()).get("sha")
+    except Exception:
+        sha = None
+    body = {"message": message, "content": base64.b64encode(data_bytes).decode()}
+    if sha:
+        body["sha"] = sha
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="PUT", headers={
+        "Authorization": "token " + token, "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json", "User-Agent": "silent-studio"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read().decode())
+
+
+def publish_to_repo(item, repo=None, token=None):
+    """Put the sticker in docs/stickers and prepend it to the gallery manifest."""
+    repo = repo or os.environ.get("ST_GALLERY_REPO", "eiad451/silent-studio")
+    token = token or os.environ.get("GITHUB_TOKEN")
+    if not token:
+        return None
+    name = item["name"]
+    try:
+        with open(item["file"], "rb") as f:
+            _gh_put(repo, "docs/stickers/" + name, f.read(), token, "sticker " + name)
+        raw = "https://raw.githubusercontent.com/%s/main/docs/gallery.json" % repo
+        try:
+            with urllib.request.urlopen(raw, timeout=20) as r:
+                gal = json.loads(r.read().decode())
+        except Exception:
+            gal = {"items": []}
+        entry = {"name": name, "text": item.get("text", ""), "source": item.get("source", ""),
+                 "made_at": item.get("made_at", ""), "measurements": item.get("measurements", {})}
+        gal["items"] = [entry] + [x for x in gal.get("items", []) if x.get("name") != name]
+        gal["items"] = gal["items"][:40]
+        gal["count"] = len(gal["items"])
+        gal["updated"] = entry["made_at"]
+        _gh_put(repo, "docs/gallery.json", json.dumps(gal, ensure_ascii=False, indent=1).encode(),
+                token, "gallery " + name)
+        return "https://raw.githubusercontent.com/%s/main/docs/stickers/%s" % (repo, name)
+    except Exception as e:
+        return {"error": str(e)[:200]}

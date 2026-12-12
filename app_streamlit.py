@@ -16,7 +16,7 @@ os.environ.setdefault("ST_WHISPER_MODEL2", "tiny")
 os.environ.setdefault("ST_WHISPER_FINAL", "base")
 os.environ.setdefault("ST_OUT", "/tmp/silent-stickers")
 
-from studio import brain, worker
+from studio import brain, deliver, worker
 
 st.set_page_config(page_title="Silent Studio", page_icon="🎬", layout="centered")
 
@@ -94,6 +94,7 @@ def main():
         with st.spinner("بقص وأكتب على الفيديو…"):
             item, err = worker.style_upload(tmp)
         if item:
+            deliver.publish_to_repo(item)
             st.session_state.hist.append(("assistant", "خد يا ريس، نفس الستايل.", [item["file"]]))
         else:
             st.session_state.hist.append(
@@ -123,6 +124,8 @@ def main():
                 st.session_state.hist.append(
                     ("assistant", "مفيش مشهد نضف دلوقتي. بجرب مصدر تاني.", []))
             else:
+                for m in made:
+                    deliver.publish_to_repo(m)
                 files = [m["file"] for m in made]
                 line = brain.reply(msg, made) or "خد يا ريس."
                 st.session_state.hist.append(("assistant", line, files))
