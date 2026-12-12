@@ -197,8 +197,13 @@ def discover_by_query(query, limit=6):
                 out.append(v)
         if len(out) >= limit:
             return out
+    if out:
+        return out[:limit]
     q = 'mediatype:movies AND (title:(%s) OR subject:(%s))' % (query, query)
+    BAD = ('لطمي', 'فتاوى', 'اناشيد', 'أناشيد', 'اطفال', 'أطفال', 'قران', 'قرآن')
     for doc in search_identifiers(q, rows=25):
+        if any(b in (doc.get("title") or "") for b in BAD):
+            continue
         ident = doc.get("identifier")
         if not ident:
             continue
