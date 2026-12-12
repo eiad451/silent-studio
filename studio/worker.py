@@ -161,6 +161,9 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
 
     clip, chosen, start = best
     clip5 = cut_window(clip, chosen, os.path.join(workdir, "clip5.mp4"))
+    marks = P.detect_logos(clip5)
+    if marks:
+        clip5 = P.remove_marks(clip5, marks, os.path.join(workdir, "clip5_clean.mp4"))
     chunks = refine(clip5, chosen, workdir)
     if not chunks:
         return None, "final pass disagreed with the window"
@@ -189,6 +192,7 @@ def make_from_source(source, state, workdir=None, region=None, tag=""):
         "measurements": meas,
         "checks": {k: v for k, v in ver.items() if k != "frames"},
         "frames": frames,
+        "marks_removed": marks if "marks" in dir() else [],
         "made_at": stamp,
     }, None
 

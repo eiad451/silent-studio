@@ -455,28 +455,25 @@ def detect_logos(clip, samples=10):
     for name, (x0, y0) in corners.items():
         sub_std = std[y0:y0 + ch, x0:x0 + cw]
         sub_mean = mean[y0:y0 + ch, x0:x0 + cw]
-        static = sub_std < 5.0
-        # ignore near-uniform areas (sky, walls) that are static anyway
-        lo, hi = np.percentile(sub_mean, 5), np.percentile(sub_mean, 95)
-        contrast = (hi - lo) > 12
-        if not contrast:
-            continue
+        gray = sub_mean.mean(axis=2)
+        # a wall is static and smooth; a channel bug is static and full of edges,
+        # so only edgey static pixels count as a candidate
+        gx = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+        gy = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+        static = (sub_std < 5.0) & ((gx + gy) > 7.0)
         ys, xs = np.nonzero(static)
         if xs.size < cw * ch * 0.004:
             continue
-        # keep only the densest cluster: rows/cols that hold most static pixels
-        col_counts = np.bincount(xs, minlength=cw)
-        row_counts = np.bincount(ys, minlength=ch)
-        cols = np.nonzero(col_counts > max(3, col_counts.max() * 0.25))[0]
-        rows = np.nonzero(row_counts > max(3, row_counts.max() * 0.25))[0]
-        if cols.size == 0 or rows.size == 0:
-            continue
-        bx, bw_ = int(cols.min()), int(cols.max() - cols.min() + 1)
-        by, bh_ = int(rows.min()), int(rows.max() - rows.min() + 1)
+        x_lo, x_hi = np.percentile(xs, [3, 97])
+        y_lo, y_hi = np.percentile(ys, [3, 97])
+        bx, bw_ = int(x_lo), int(x_hi - x_lo + 1)
+        by, bh_ = int(y_lo), int(y_hi - y_lo + 1)
         if bw_ < 18 or bh_ < 10:
             continue
         if bw_ * bh_ > W_ * H_ * 0.06:
             continue
+        if xs.size / float(bw_ * bh_) < 0.035:
+            continue  # scattered background edges, not a solid mark
         pad = 6
         bx = max(1, x0 + bx - pad)
         by = max(1, y0 + by - pad)
