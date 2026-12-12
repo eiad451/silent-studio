@@ -1,3 +1,14 @@
+---
+title: Silent Studio
+emoji: 🎬
+colorFrom: gray
+colorTo: gray
+sdk: gradio
+app_file: app.py
+pinned: false
+short_description: ملصقات فيديو ٥ ثواني بالعربي
+---
+
 # Silent Studio
 
 An app that makes 5-second Arabic sticker clips by itself: it finds an Egyptian
